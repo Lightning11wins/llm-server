@@ -54,7 +54,7 @@ class TransformersBackend(Backend):
 		if tok.pad_token_id is None:
 			tok.pad_token_id = tok.eos_token_id
 		self.tokenizer = tok
-		self.model = AutoModelForCausalLM.from_pretrained(path, device_map="auto")
+		self.model = AutoModelForCausalLM.from_pretrained(path, device_map="auto", torch_dtype="auto")
 
 	def unload(self) -> None:
 		# Generate threads hold references to the model, so nothing is freed until they all exit.
