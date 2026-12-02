@@ -22,6 +22,8 @@ methods. The server calls them from a thread pool so the event loop stays free.
     {"tool_calls": [...]}  OpenAI-shaped tool calls, emitted once at the end (chat mode)
     {"stop_reason": str}   one of "eos", "length", "stop" or "tool"; emitted once at the end
     {"usage": {...}}       prompt_tokens, completion_tokens and context_length; emitted last
+
+`score()` reports how predictable a given text is to the model; see Backend.score.
 """
 import json
 from abc import ABC, abstractmethod
@@ -58,6 +60,10 @@ class TemplateError(Exception):
 	"""Raised when messages/tools cannot be rendered through the model's chat template (a client error)."""
 
 
+class ScoreError(Exception):
+	"""Raised when a model cannot score the given text (a client error)."""
+
+
 class Backend(ABC):
 	def __init__(self, name: str, model_dir: Path, config: dict[str, Any]) -> None:
 		self.name = name
@@ -81,6 +87,17 @@ class Backend(ABC):
 	def render_template(self, messages: list[Message], tools: list[dict[str, Any]] | None, template_args: dict[str, Any]) -> str:
 		"""Render messages through the model's chat template and return the prompt text.
 		Raises TemplateError if the model has no template or the input does not fit it."""
+
+	def score(self, context: str, text: str, top_k: int) -> dict[str, Any]:
+		"""Score each token of `text` as read right after `context`. Blocking. Returns
+		{"tokens": [...], "usage": {"context_tokens", "text_tokens", "context_length"}} with one entry per
+		token of `text`, in order:
+			start, end   character offsets of the token in `text`
+			logprob      natural log of the probability the model gave this token
+			entropy      entropy in nats of the model's prediction at this position
+			top          the model's `top_k` likeliest tokens here, [{"text", "logprob"}], likeliest first
+		Raises ScoreError if this backend cannot score or the input does not fit the model."""
+		raise ScoreError(f"backend '{self.config['backend']}' does not support scoring")
 
 	def has_chat_template(self) -> bool:
 		"""Whether chat-mode requests (messages) can be served. Only valid after load()."""

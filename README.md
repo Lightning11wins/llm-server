@@ -112,7 +112,7 @@ For the MoE model, `--n-cpu-moe N` keeps the experts of the first N of 40 layers
 {"backend": "transformers"}
 ```
 
-The directory must be a standard HuggingFace model directory: `config.json`, tokenizer files, and weight files. It is loaded with `device_map="auto"`.
+The directory must be a standard HuggingFace model directory: `config.json`, tokenizer files, and weight files. It is loaded with `device_map="auto"`, in the dtype its `config.json` names (bf16 for most current models).
 
 Chat requests are rendered with the tokenizer's chat template. A model whose tokenizer has none (GPT-2) accepts raw prompts only and answers chat requests with HTTP 400. This backend does not split reasoning or tool calls out of the output: whatever the model prints arrives as `token` events, so a harness that needs `reasoning` and `tool_calls` events should run its models on `llama-cpp`.
 
@@ -252,6 +252,29 @@ The server is stateless: send the whole conversation every turn. `llama-server` 
 
 Returns `{"prompt": "<|im_start|>system\n..."}`: the exact text a `/run` with the same fields would feed the model. For checking what a template does with your messages. Same validation and errors as `/run` in chat mode.
 
+### POST /score
+
+```json
+{"model": "qwen2.5-coder-3b", "context": "<|file_sep|>style.md\n...", "text": "int main(void)\n...", "top_k": 5, "autoload": false, "ttl": 300}
+```
+
+Reports how predictable each token of `text` is when the model reads it right after `context`. `context` is optional and is not scored. `top_k` (0 to 20, default 5) is how many alternatives to list per token.
+
+```json
+{
+  "tokens": [{"start": 0, "end": 3, "logprob": -2.31, "entropy": 1.87,
+              "top": [{"text": "int", "logprob": -0.4}, ...]}, ...],
+  "usage": {"context_tokens": 1200, "text_tokens": 5400, "context_length": 32768}
+}
+```
+
+- `start`, `end`: character offsets of the token in `text`.
+- `logprob`: natural log of the probability the model gave the token. Surprisal in bits is `-logprob / ln 2`.
+- `entropy`: how unsure the model was at that position, in nats.
+- `top`: the likeliest tokens at that position, likeliest first.
+
+Only the `transformers` backend scores; others return HTTP 400, as do inputs the model cannot fit. Text longer than the model's context is scored in overlapping windows, each starting with the whole `context`, so `context` must leave room for at least 256 text tokens. Base (non-chat) models give the most meaningful probabilities.
+
 ## llm CLI
 
 ```bash
@@ -263,6 +286,7 @@ Returns `{"prompt": "<|im_start|>system\n..."}`: the exact text a `/run` with th
              [--tools <file.json>] [--no-thinking] [--template-arg key=json ...] [<generation flags>]
 ./llm template <name> [--system ...] [--messages ...] [--user ...] [--tools ...] \
              [--no-thinking] [--template-arg key=json ...] [--autoload --ttl <s>]
+./llm score  <name> <file|-> [--context <file>] [--top-k <n>] [--autoload --ttl <s>]
 
 # generation flags:
   [--autoload --ttl <s>] [--max-tokens <n>] [--temperature <f>] [--top-p <f>] [--repetition-penalty <f>]
@@ -272,6 +296,8 @@ Returns `{"prompt": "<|im_start|>system\n..."}`: the exact text a `/run` with th
 `--host` and `--port` default to `$LLM_HOST` and `$LLM_PORT`, or `localhost:8741`.
 
 `chat` builds the message list as `--system`, then the contents of `--messages` (a JSON list, e.g. a saved history), then `--user`. Answer text goes to stdout; thinking, `stop_reason` and `usage` go to stderr; tool calls are printed to stdout as JSON. `--json` prints every event as one JSON line instead. `--no-thinking` is shorthand for `--template-arg enable_thinking=false`. Template-arg values are JSON, so strings need quotes: `--template-arg 'reasoning_effort="low"'`.
+
+`score` prints the `/score` response as JSON.
 
 ```bash
 ./llm chat qwen3.5-9b --autoload --ttl 600 --no-thinking --user "What is 2+2?"
@@ -286,7 +312,7 @@ Returns `{"prompt": "<|im_start|>system\n..."}`: the exact text a `/run` with th
 ./run-tests.sh qwen3.5-9b     # just the named models
 ```
 
-Per model this covers raw and stop-string completion, template rendering, chat with and without thinking, a tool call, TTL eviction and unload mid-generation. Models without a chat template must refuse chat mode.
+Per model this covers raw and stop-string completion, template rendering, chat with and without thinking, a tool call, scoring, TTL eviction and unload mid-generation. Models without a chat template must refuse chat mode, and models on backends other than `transformers` must refuse scoring.
 
 When the AppArmor profile is loaded, this offers to reload it in complain mode for the run (needs `sudo`), so a rule that is too tight is reported at the end rather than breaking a test in the middle, and puts it back in enforce mode afterwards. Any reported denial fails the run. Complain mode applies to every process under the profile, so the script refuses to start while a `./run.sh` server is running.
 

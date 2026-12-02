@@ -140,6 +140,30 @@ def cmd_template(args: argparse.Namespace) -> None:
 		sys.exit(1)
 
 
+def cmd_score(args: argparse.Namespace) -> None:
+	body: dict[str, object] = {"model": args.model, "text": _read_text(args.file)}
+	if args.context:
+		body["context"] = _read_text(args.context)
+	if args.top_k is not None:
+		body["top_k"] = args.top_k
+	if args.autoload:
+		body["autoload"] = True
+	if args.ttl is not None:
+		body["ttl"] = args.ttl
+	_post(f"{args.base}/score", body)
+
+
+def _read_text(path: str) -> str:
+	try:
+		if path == "-":
+			return sys.stdin.read()
+		with open(path) as f:
+			return f.read()
+	except (OSError, UnicodeDecodeError) as e:
+		print(f"Error: cannot read {path}: {e}", file=sys.stderr)
+		sys.exit(2)
+
+
 def _run(args: argparse.Namespace, body: dict[str, object]) -> None:
 	req = urllib.request.Request(
 		f"{args.base}/run",
@@ -283,9 +307,18 @@ def main():
 	p_template.add_argument("--autoload", action="store_true")
 	_add_chat_args(p_template)
 
+	p_score = sub.add_parser("score", help="print how predictable each token of a text is, as JSON")
+	p_score.add_argument("model")
+	p_score.add_argument("file", help="text to score; - for stdin")
+	p_score.add_argument("--context", default=None, help="file the model reads before the text, unscored")
+	p_score.add_argument("--top-k", type=int, default=None, dest="top_k", help="alternatives to list per token")
+	p_score.add_argument("--ttl", type=float, default=None)
+	p_score.add_argument("--autoload", action="store_true")
+
 	args = parser.parse_args()
 	args.base = f"http://{args.host}:{args.port}"
-	commands = {"list": cmd_list, "load": cmd_load, "unload": cmd_unload, "run": cmd_run, "chat": cmd_chat, "template": cmd_template}
+	commands = {"list": cmd_list, "load": cmd_load, "unload": cmd_unload, "run": cmd_run, "chat": cmd_chat,
+				"template": cmd_template, "score": cmd_score}
 	try:
 		commands[args.cmd](args)
 	except urllib.error.URLError as e:

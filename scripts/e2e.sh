@@ -67,6 +67,40 @@ for m in "${MODELS[@]}"; do
 	echo "--- run with stop (expect stop_reason: stop):"
 	expect "stop_reason: stop" ./llm --port $PORT run "$m" --ttl $TTL --prompt "1, 2, 3, 4," --max-tokens 40 --stop "," --temperature 0.3
 
+	# Scoring: transformers models must cover the text with tokens, find a counting sequence
+	# predictable, and use the context; other backends must refuse with a clear 400.
+	echo "--- score:"
+	backend="$(venv/bin/python -c 'import json, sys; print(json.load(open(sys.argv[1]))["backend"])' "models/$m/model.json")"
+	if [ "$backend" = "transformers" ]; then
+		sdir="$(mktemp -d)"
+		printf '1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12' > "$sdir/count"
+		printf 'The wizard Zorblax lives in a tower.\n' > "$sdir/context"
+		printf 'Everyone fears Zorblax' > "$sdir/name"
+		./llm --port $PORT score "$m" "$sdir/count" --ttl $TTL > "$sdir/count.json" || fail=1
+		./llm --port $PORT score "$m" "$sdir/name" --ttl $TTL --top-k 0 > "$sdir/cold.json" || fail=1
+		./llm --port $PORT score "$m" "$sdir/name" --ttl $TTL --top-k 0 --context "$sdir/context" > "$sdir/warm.json" || fail=1
+		venv/bin/python - "$sdir" <<-'EOF' || fail=1
+			import json, sys
+			d = sys.argv[1]
+			text = open(f"{d}/count").read()
+			toks = json.load(open(f"{d}/count.json"))["tokens"]
+			assert "".join(text[t["start"]:t["end"]] for t in toks) == text, "tokens do not cover the text in order"
+			assert all(len(t["top"]) == 5 for t in toks), "expected the default 5 alternatives per token"
+			late = sum(-t["logprob"] for t in toks[-6:]) / 6
+			assert late < 1.0, f"counting should be predictable by its end; mean surprisal {late:.2f} nats"
+			def name_cost(f):
+			    toks = json.load(open(f"{d}/{f}"))["tokens"]
+			    assert all(t["top"] == [] for t in toks), "top_k 0 should list no alternatives"
+			    return -sum(t["logprob"] for t in toks)
+			cold, warm = name_cost("cold.json"), name_cost("warm.json")
+			assert warm < cold - 5, f"context should make the name predictable: {cold:.1f} nats cold, {warm:.1f} warm"
+			print(f"ok: counting ends at {late:.2f} nats/token; name costs {cold:.1f} nats cold, {warm:.1f} with context")
+		EOF
+		rm -rf "$sdir"
+	else
+		expect "does not support scoring" ./llm --port $PORT score "$m" README.md --ttl $TTL
+	fi
+
 	# Chat mode: models without a chat template (gpt2) must be refused with a clear 400; the rest
 	# must answer, render their template and call a tool when asked to.
 	echo "--- template:"
