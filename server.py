@@ -66,6 +66,7 @@ log.propagate = False  # prevent double-printing via root logger
 # Silence noisy library output (progress bars, pad_token warnings, etc.)
 hf_logging.set_verbosity_error()
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
+logging.getLogger("bitsandbytes").setLevel(logging.ERROR)  # int8 layers warn on every bf16 input
 
 
 # ── Model registry ─────────────────────────────────────────────────────────────
