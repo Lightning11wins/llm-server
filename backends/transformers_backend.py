@@ -8,6 +8,9 @@ Chat requests are rendered with the tokenizer's `apply_chat_template`; models wh
 tokenizer has no chat template (e.g. GPT-2) accept raw prompts only. Reasoning and
 tool calls are not parsed out of the output on this backend: whatever the model
 prints is streamed as `token` events.
+
+Scoring needs a fast tokenizer (for character offsets). Text longer than the model's
+context is scored in overlapping windows, each starting with the full context.
 """
 import gc
 import threading
@@ -16,9 +19,11 @@ from typing import Any, Iterator
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase, StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
 
-from . import Backend, GenEvent, GenParams, Message, TemplateError
+from . import Backend, GenEvent, GenParams, Message, ScoreError, TemplateError
 
 STREAMER_TIMEOUT = 60  # seconds to wait for the next token before giving up
+SCORE_CHUNK      = 512  # tokens per forward pass when scoring; bounds the memory held by one pass's logits
+MIN_SCORE_WINDOW = 256  # fewest text tokens a scoring window must leave room for after the context
 
 
 # Ends generation at the next token once `event` is set, so unload() can stop a running generate.
@@ -39,6 +44,43 @@ def _generate_into(result: dict[str, Any], model: PreTrainedModel, kwargs: dict[
 		raise
 
 
+# Runs the forward passes for score() on a thread. Each window is (token ids, index of its first scored
+# token). Appends one (logprob, entropy, top ids, top logprobs) tuple per scored token to result["stats"].
+def _score_into(result: dict[str, Any], model: PreTrainedModel, stop: threading.Event,
+				windows: list[tuple[list[int], int]], top_k: int) -> None:
+	stats: list[tuple[float, float, list[int], list[float]]] = []
+	try:
+		with torch.inference_mode():
+			for window, first in windows:
+				past = None
+				for a in range(0, len(window), SCORE_CHUNK):
+					if stop.is_set():
+						return
+					chunk = window[a:a + SCORE_CHUNK]
+					out = model(input_ids=torch.tensor([chunk], device=model.device), past_key_values=past, use_cache=True)
+					past = out.past_key_values
+					# logits[j] predicts window[a + j + 1]; keep the rows whose target is scored.
+					j0 = max(0, first - a - 1)
+					j1 = min(len(chunk), len(window) - a - 1)
+					if j0 >= j1:
+						continue
+					logp = torch.log_softmax(out.logits[0, j0:j1].float(), dim=-1)
+					targets = torch.tensor(window[a + j0 + 1:a + j1 + 1], device=logp.device)
+					logprobs = logp.gather(1, targets[:, None])[:, 0].tolist()
+					entropies = (-(logp.exp() * logp).sum(dim=-1)).tolist()
+					if top_k:
+						top_lps, top_ids = logp.topk(top_k, dim=-1)
+						tops = zip(top_ids.tolist(), top_lps.tolist())
+					else:
+						tops = (([], []) for _ in logprobs)
+					stats.extend((lp, ent, ids, lps) for lp, ent, (ids, lps) in zip(logprobs, entropies, tops))
+					del out, logp
+		result["stats"] = stats
+	except BaseException as e:
+		result["error"] = e
+		raise
+
+
 class TransformersBackend(Backend):
 	model: PreTrainedModel | None = None
 	tokenizer: PreTrainedTokenizerBase | None = None
@@ -46,7 +88,7 @@ class TransformersBackend(Backend):
 		super().__init__(*args, **kwargs)
 		self._stop = threading.Event()
 		self._lock = threading.Lock()  # guards _threads and the start-vs-unload decision
-		self._threads: set[threading.Thread] = set()  # generate threads that may still be running
+		self._threads: set[threading.Thread] = set()  # generate and score threads that may still be running
 
 	def load(self) -> None:
 		path = str(self.model_dir)
@@ -57,7 +99,7 @@ class TransformersBackend(Backend):
 		self.model = AutoModelForCausalLM.from_pretrained(path, device_map="auto", torch_dtype="auto")
 
 	def unload(self) -> None:
-		# Generate threads hold references to the model, so nothing is freed until they all exit.
+		# Generate and score threads hold references to the model, so nothing is freed until they all exit.
 		# Stop them at their next token and wait, so the VRAM is actually returned before we report
 		# done. The event is set before taking the lock, so no new thread can start after the snapshot.
 		self._stop.set()
@@ -94,6 +136,66 @@ class TransformersBackend(Backend):
 		assert isinstance(prompt, str)
 		return prompt
 
+	# Start a thread that uses the model, unless unload() has begun; unload() waits for it to exit.
+	def _start(self, thread: threading.Thread) -> None:
+		with self._lock:
+			if self._stop.is_set():
+				raise RuntimeError("model unloaded")
+			self._threads = {t for t in self._threads if t.is_alive()}
+			self._threads.add(thread)
+			thread.start()
+
+	def score(self, context: str, text: str, top_k: int) -> dict[str, Any]:
+		model, tok = self.model, self.tokenizer
+		assert model is not None and tok is not None, "score() called before load()"
+		if not tok.is_fast:
+			raise ScoreError("model has no fast tokenizer, which scoring needs for character offsets")
+		start_id = tok.bos_token_id if tok.bos_token_id is not None else tok.eos_token_id
+		if start_id is None:
+			raise ScoreError("model has neither a BOS nor an EOS token to start the text from")
+		limit = self.context_length()
+		if limit is None:
+			raise ScoreError("model's context length is unknown")
+
+		# The start token marks a new document, so even the first token of the text gets a prediction.
+		prefix = [start_id] + (tok(context, add_special_tokens=False)["input_ids"] if context else [])
+		enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
+		ids, offsets = enc["input_ids"], enc["offset_mapping"]
+		budget = limit - len(prefix)
+		if budget < MIN_SCORE_WINDOW:
+			raise ScoreError(f"context is {len(prefix) - 1} tokens, leaving {budget} of the model's {limit} for the text; "
+							 f"at least {MIN_SCORE_WINDOW} are needed")
+
+		# Each window after the first repeats the half budget of text before it, so no token is scored cold.
+		windows: list[tuple[list[int], int]] = []
+		scored = 0
+		while scored < len(ids):
+			left = 0 if scored == 0 else scored - budget // 2
+			end = min(len(ids), left + budget)
+			windows.append((prefix + ids[left:end], len(prefix) + scored - left))
+			scored = end
+
+		result: dict[str, Any] = {}
+		thread = threading.Thread(target=_score_into, args=(result, model, self._stop, windows, top_k), daemon=True)
+		self._start(thread)
+		del model  # unload() frees the weights once the thread exits; this frame must not keep them alive
+		thread.join()
+		if self._stop.is_set():
+			raise RuntimeError("model unloaded")
+		if "error" in result:
+			raise RuntimeError(f"scoring failed: {result['error']}")
+
+		decoded: dict[int, str] = {}
+		def piece(token_id: int) -> str:
+			if token_id not in decoded:
+				decoded[token_id] = tok.decode([token_id])
+			return decoded[token_id]
+
+		tokens = [{"start": start, "end": end, "logprob": round(lp, 4), "entropy": round(ent, 4),
+				   "top": [{"text": piece(i), "logprob": round(l, 4)} for i, l in zip(top_ids, top_lps)]}
+				  for (start, end), (lp, ent, top_ids, top_lps) in zip(offsets, result["stats"], strict=True)]
+		return {"tokens": tokens, "usage": {"context_tokens": len(prefix) - 1, "text_tokens": len(ids), "context_length": limit}}
+
 	def generate(self, params: GenParams) -> Iterator[GenEvent]:
 		model, tok = self.model, self.tokenizer
 		assert model is not None and tok is not None, "generate() called before load()"
@@ -116,12 +218,7 @@ class TransformersBackend(Backend):
 			kwargs.update(stop_strings=params.stop, tokenizer=tok)
 		result: dict[str, Any] = {}
 		thread = threading.Thread(target=_generate_into, args=(result, model, kwargs), daemon=True)
-		with self._lock:
-			if self._stop.is_set():
-				raise RuntimeError("model unloaded")
-			self._threads = {t for t in self._threads if t.is_alive()}
-			self._threads.add(thread)
-			thread.start()
+		self._start(thread)
 		# This suspended frame must not keep the weights alive: unload() frees them right after the
 		# generate thread exits, possibly before the server gets around to closing this generator.
 		del model, inputs, kwargs

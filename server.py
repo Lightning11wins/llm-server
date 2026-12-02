@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from transformers import logging as hf_logging
 
-from backends import Backend, GenParams, ModelConfigError, TemplateError, create_backend, read_model_config
+from backends import Backend, GenParams, ModelConfigError, ScoreError, TemplateError, create_backend, read_model_config
 
 
 # ── Configuration ──────────────────────────────────────────────────────────────
@@ -27,6 +27,8 @@ DEFAULT_MAX_TOKENS      = 512
 DEFAULT_TEMPERATURE     = 1.0
 DEFAULT_TOP_P           = 1.0
 DEFAULT_REPEAT_PENALTY  = 1.0
+DEFAULT_SCORE_TOP_K     = 5
+MAX_SCORE_TOP_K         = 20
 TTL_MONITOR_INTERVAL    = 5
 
 MODEL_NAME_REGEX        = r"[a-zA-Z0-9_-][a-zA-Z0-9._-]*"  # no leading dot, no path separators
@@ -287,6 +289,14 @@ class TemplateReq(ChatFields):
 	ttl: float = Field(DEFAULT_TTL, gt=0)
 	autoload: bool = False
 
+class ScoreReq(StrictModel):
+	model: str
+	text: str = Field(min_length=1)
+	context: str = ""
+	top_k: int = Field(DEFAULT_SCORE_TOP_K, ge=0, le=MAX_SCORE_TOP_K)
+	ttl: float = Field(DEFAULT_TTL, gt=0)
+	autoload: bool = False
+
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 # Ensure that name is a syntactically valid model name.
@@ -491,6 +501,34 @@ async def template(req: TemplateReq) -> dict[str, str]:
 			_refresh_ttl(loaded_model, req.ttl)
 	log.info(f"Request completed: POST /template  model={req.model}")
 	return {"prompt": prompt}
+
+
+# Score how predictable each token of a text is to the model. Queues behind generation on the same model.
+@app.post("/score")
+async def score(req: ScoreReq) -> dict[str, Any]:
+	log.info(f"Request received: POST /score  model={req.model}  chars={len(req.text)}")
+	loaded_model = await pin_model("/score", req.model, req.autoload, req.ttl)
+	try:
+		async with loaded_model["lock"]:
+			if loaded_model["unloaded"]:
+				raise ModelUnloadedError
+			loop = asyncio.get_running_loop()
+			result = await loop.run_in_executor(None, loaded_model["backend"].score, req.context, req.text, req.top_k)
+	except ScoreError as e:
+		log.error(f"Request failed: POST /score  model={req.model}  {e}")
+		raise HTTPException(400, f"Model '{req.model}' cannot score this request: {e}")
+	except Exception as e:
+		if loaded_model["unloaded"] and not loaded_model["crashed"]:
+			log.info(f"Request cancelled: POST /score  model={req.model}  (model unloaded)")
+			raise HTTPException(409, f"Model '{req.model}' was unloaded; request cancelled")
+		log.error(f"Request failed: POST /score  model={req.model}  {type(e).__name__}: {e}")
+		raise HTTPException(500, f"Failed to score with model '{req.model}': {e}")
+	finally:
+		loaded_model["pinned"] -= 1
+		if not loaded_model["unloaded"]:
+			_refresh_ttl(loaded_model, req.ttl)
+	log.info(f"Request completed: POST /score  model={req.model}  tokens={len(result['tokens'])}")
+	return result
 
 
 # Stream inference events as SSE. autoload=true loads model if absent.
