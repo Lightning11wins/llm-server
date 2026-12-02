@@ -2,7 +2,9 @@
 HuggingFace transformers backend. Loads a standard HF model directory (config.json,
 tokenizer files, safetensors weights) with device_map="auto".
 
-model.json: {"backend": "transformers"}
+model.json:
+    {"backend": "transformers"}
+    {"backend": "transformers", "quantize": "8bit"}   # linear layers in int8, via bitsandbytes
 
 Chat requests are rendered with the tokenizer's `apply_chat_template`; models whose
 tokenizer has no chat template (e.g. GPT-2) accept raw prompts only. Reasoning and
@@ -17,10 +19,11 @@ import threading
 from typing import Any, Iterator
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase, StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, PreTrainedModel, PreTrainedTokenizerBase, StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
 
-from . import Backend, GenEvent, GenParams, Message, ScoreError, TemplateError
+from . import Backend, GenEvent, GenParams, Message, ModelConfigError, ScoreError, TemplateError
 
+QUANTIZATIONS = {"8bit": dict(load_in_8bit=True)}  # model.json "quantize" value -> BitsAndBytesConfig arguments
 STREAMER_TIMEOUT = 60  # seconds to wait for the next token before giving up
 SCORE_CHUNK      = 512  # tokens per forward pass when scoring; bounds the memory held by one pass's logits
 MIN_SCORE_WINDOW = 256  # fewest text tokens a scoring window must leave room for after the context
@@ -90,13 +93,19 @@ class TransformersBackend(Backend):
 		self._lock = threading.Lock()  # guards _threads and the start-vs-unload decision
 		self._threads: set[threading.Thread] = set()  # generate and score threads that may still be running
 
+		self.quantize = self.config.get("quantize")
+		if self.quantize is not None and self.quantize not in QUANTIZATIONS:
+			raise ModelConfigError(f"'quantize' must be one of {', '.join(map(repr, QUANTIZATIONS))}, not {self.quantize!r}")
+
 	def load(self) -> None:
 		path = str(self.model_dir)
 		tok = AutoTokenizer.from_pretrained(path)
 		if tok.pad_token_id is None:
 			tok.pad_token_id = tok.eos_token_id
 		self.tokenizer = tok
-		self.model = AutoModelForCausalLM.from_pretrained(path, device_map="auto", torch_dtype="auto")
+		quantization = BitsAndBytesConfig(**QUANTIZATIONS[self.quantize]) if self.quantize else None
+		self.model = AutoModelForCausalLM.from_pretrained(path, device_map="auto", torch_dtype="auto",
+														  quantization_config=quantization)
 
 	def unload(self) -> None:
 		# Generate and score threads hold references to the model, so nothing is freed until they all exit.

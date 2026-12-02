@@ -114,6 +114,8 @@ For the MoE model, `--n-cpu-moe N` keeps the experts of the first N of 40 layers
 
 The directory must be a standard HuggingFace model directory: `config.json`, tokenizer files, and weight files. It is loaded with `device_map="auto"`, in the dtype its `config.json` names (bf16 for most current models).
 
+`"quantize": "8bit"` loads the model's linear layers in int8 with bitsandbytes, about halving its VRAM. Qwen2.5-Coder-3B, for example, takes about 3.5 GB this way, against 6.2 GB in bf16, at some cost in speed.
+
 Chat requests are rendered with the tokenizer's chat template. A model whose tokenizer has none (GPT-2) accepts raw prompts only and answers chat requests with HTTP 400. This backend does not split reasoning or tool calls out of the output: whatever the model prints arrives as `token` events, so a harness that needs `reasoning` and `tool_calls` events should run its models on `llama-cpp`.
 
 ## Start
